@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Check, Loader2, Search, Users, X } from "lucide-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
+import {
+  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
+} from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -17,6 +19,8 @@ import { staffService } from "@/services/admin/staffService";
 import { toast } from "sonner";
 
 const TRANSFER_LIMIT = 100;
+const copyHint = "When checked, selected Staff get the source center’s permissions at the destination. Existing destination permissions are preserved.";
+const clearStyle = "bg-rose-100 text-rose-800 hover:bg-rose-200 dark:bg-rose-950 dark:text-rose-200 dark:hover:bg-rose-900";
 
 function initials(name) {
   return (name || "Staff").trim().split(/\s+/).slice(0, 2)
@@ -37,16 +41,27 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
   const [loadError, setLoadError] = useState("");
   const [retryCount, setRetryCount] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [copyPermissions, setCopyPermissions] = useState(null);
+  const [confirming, setConfirming] = useState(false);
+  const [mode, setMode] = useState("");
+  const [saveError, setSaveError] = useState("");
 
   const sourceName = centres.find((center) => String(center.id) === String(centerId))?.name;
-  const destinations = centres.filter((center) => String(center.id) !== String(centerId));
-  const hasDestination = destinations.some((center) => String(center.id) === destination);
+  const destinations = Array.from(new Map(centres
+    .filter((center) => Number(center.id) > 0 && String(center.id) !== String(centerId))
+    .map((center) => [String(center.id), center])).values());
+  const target = destinations.find((center) => String(center.id) === destination);
 
   useEffect(() => {
     let current = true;
     setLoading(true);
     setLoadError("");
     setRows([]);
+    setDestination("");
+    setCopyPermissions(null);
+    setConfirming(false);
+    setSaveError("");
+    setMode("");
     setSelected(new Set());
 
     async function loadStaff() {
@@ -67,11 +82,24 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
           }
 
           for (const person of staff.data) {
-            staffById.set(String(person.id), person);
+            if (person.userType === "Staff" && person.id != null) {
+              staffById.set(String(person.id), person);
+            }
           }
 
           const lastPage = Number(staff.last_page ?? response.pagination?.last_page ?? 1);
-          if (page >= lastPage || !staff.data.length) break;
+          if (!Number.isInteger(lastPage) || lastPage < 1 ||
+              Number(staff.current_page ?? page) !== page) {
+            throw new Error("Could not verify the staff list. Please retry.");
+          }
+          if (page >= lastPage) {
+            const total = Number(staff.total ?? response.pagination?.total ?? staffById.size);
+            if (staffById.size !== total) {
+              throw new Error("The staff list changed during loading. Please retry.");
+            }
+            break;
+          }
+          if (!staff.data.length) throw new Error("Incomplete staff list. Please retry.");
         }
 
         if (current) setRows([...staffById.values()]);
@@ -108,41 +136,109 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
     });
   }
 
-  function selectVisible() {
-    setSelected((current) => {
-      const next = new Set(current);
-      for (const person of visibleRows) {
-        if (next.size >= TRANSFER_LIMIT) break;
-        next.add(String(person.id));
-      }
-      return next;
-    });
+  const allMatching = visibleRows.length > 0 && unselectedVisible.length === 0;
+  const canContinue = !loading && !loadError && !saving && !!target && selected.size > 0 && copyPermissions !== null;
+
+  useEffect(() => {
+    if (!selected.size) setCopyPermissions(null);
+  }, [selected.size]);
+
+  function toggleMatching() {
+    if (!allMatching && unselectedVisible.length > remainingSlots) {
+      toast.error("You can select up to 100 staff. Narrow the search or select individually.");
+      return;
+    }
+    const next = new Set(selected);
+    for (const person of visibleRows) {
+      if (allMatching) next.delete(String(person.id));
+      else next.add(String(person.id));
+    }
+    setSelected(next);
   }
 
-  async function transfer(event) {
+  function review(event) {
     event.preventDefault();
-    if (loading || loadError || saving || !hasDestination || !selected.size) return;
+    if (!canContinue) return;
+    setMode("");
+    setSaveError("");
+    setConfirming(true);
+  }
+
+  async function transfer() {
+    if (!confirming || !mode || !canContinue) return;
     setSaving(true);
+    setSaveError("");
     try {
       const result = await staffService.transferStaff({
         source_center_id: centerId,
         destination_center_id: destination,
         staff_ids: [...selected],
+        mode,
+        copy_permissions: copyPermissions,
       });
       if (!result.status) throw new Error(result.message || "Could not transfer staff.");
       toast.success(result.message || "Staff transferred.");
       onClose();
       onTransferred();
     } catch (error) {
-      toast.error(error?.response?.data?.message || error.message || "Could not transfer staff.");
+      setSaveError(error?.response?.data?.message || error.message || "Could not transfer staff.");
     } finally {
       setSaving(false);
     }
   }
 
+  if (confirming) {
+    return (
+      <Dialog key="confirm" open onOpenChange={(open) => { if (!open && !saving) setConfirming(false); }}>
+        <DialogContent className="max-h-[90dvh] w-[95vw] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Confirm staff transfer</DialogTitle>
+            <DialogDescription>
+              {selected.size} selected · {sourceName || "Current center"} → {target?.name || "Destination unavailable"}
+            </DialogDescription>
+          </DialogHeader>
+          <fieldset disabled={saving} className="space-y-2">
+            <legend className="sr-only">Choose how to transfer staff</legend>
+            {[
+              ["keep", "Keep Staff at both centers",
+                "Add destination access. Keep source membership, rooms and permissions."],
+              ["move", "Move Staff to the destination",
+                "Remove source membership, room assignments and center permissions. Past records stay at the source."],
+            ].map(([value, title, description]) => (
+              <label key={value} className={cn(
+                "flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition-colors",
+                mode === value ? "border-primary bg-primary/5" : "hover:bg-muted/50",
+              )}>
+                <input type="radio" name="transfer-mode" value={value} checked={mode === value}
+                  className="mt-1 accent-primary" onChange={() => { setMode(value); setSaveError(""); }} />
+                <span>
+                  <span className="block text-sm font-semibold">{title}</span>
+                  <span className="mt-1 block text-sm text-muted-foreground">{description}</span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          <p className="rounded-lg bg-muted p-3 text-sm">
+            {copyPermissions
+              ? "Copy source permissions where available. Keep any existing destination permissions."
+              : "Keep existing destination permissions. New memberships without permissions use Staff defaults."}
+          </p>
+          {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" variant="outline" disabled={saving} onClick={() => setConfirming(false)}>Back</Button>
+            <Button type="button" disabled={!mode || !canContinue} onClick={transfer}>
+              {saving && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+              {saving ? "Saving…" : mode === "move" ? "Confirm move" : mode === "keep" ? "Confirm both centers" : "Confirm"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
-      <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+    <Dialog key="picker" open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
+      <DialogContent className="flex max-h-[90dvh] flex-col gap-0 overflow-hidden p-0 w-[96vw] sm:max-w-3xl">
         <DialogHeader className="border-b px-5 py-5 pr-12 text-left sm:px-6">
           <div className="flex items-center gap-3">
             <span className="rounded-xl bg-primary/10 p-2.5 text-primary">
@@ -151,13 +247,13 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
             <div>
               <DialogTitle>Transfer staff</DialogTitle>
               <DialogDescription className="mt-1">
-                Move staff from {sourceName || "the current center"} to another center.
+                Select staff from {sourceName || "the current center"}.
               </DialogDescription>
             </div>
           </div>
         </DialogHeader>
 
-        <form onSubmit={transfer} className="flex min-h-0 flex-col">
+        <form onSubmit={review} className="flex min-h-0 flex-col">
           <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
             <div className="space-y-1.5">
               <label htmlFor="transfer-destination" className="text-sm font-medium">
@@ -178,6 +274,53 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
               </select>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span aria-live="polite" className="whitespace-nowrap font-medium tabular-nums">
+                {rows.length} Staff available · <span className="text-primary">{selected.size} selected</span>
+              </span>
+              {selected.size > 0 && (
+                <div role="radiogroup" aria-label="Copy permissions" aria-required="true"
+                  className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <TooltipProvider delayDuration={200}>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button type="button" className="px-1 font-medium underline decoration-dotted underline-offset-4"
+                          aria-description={copyHint}>
+                          Copy permissions? <span className="text-destructive" aria-hidden="true">*</span>
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent className="z-[70] max-w-64">{copyHint}</TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                  <div className="inline-flex shrink-0 rounded-full border bg-muted p-0.5">
+                    {[true, false].map((choice) => (
+                      <label key={String(choice)} className={cn(
+                        "relative inline-flex h-7 w-14 cursor-pointer select-none items-center justify-center gap-1 rounded-full text-xs font-semibold transition-colors focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-1",
+                        copyPermissions !== choice
+                          ? "text-muted-foreground hover:bg-background hover:text-foreground"
+                          : choice
+                            ? "bg-green-700 text-white shadow-sm hover:bg-green-800"
+                            : "bg-red-700 text-white shadow-sm hover:bg-red-800",
+                      )}>
+                        <input type="radio" name="copy_permissions" required
+                          value={String(choice)} checked={copyPermissions === choice}
+                          onChange={() => setCopyPermissions(choice)}
+                          className="sr-only" />
+                        {copyPermissions === choice && <Check aria-hidden="true" className="h-3 w-3" />}
+                        {choice ? "Yes" : "No"}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <Button type="button" size="sm" variant="secondary"
+                className={cn("h-8 px-2.5 text-xs", allMatching && clearStyle)}
+                disabled={loading || saving || !visibleRows.length}
+                onClick={toggleMatching}>
+                {allMatching ? "Clear matching" : "Select all matching"}
+              </Button>
+            </div>
+
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-muted-foreground" aria-hidden="true" />
               <Input
@@ -189,22 +332,6 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
                 disabled={saving}
                 className="h-10 pl-9"
               />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2" aria-live="polite">
-                <Badge variant="outline">{search.trim() ? `${visibleRows.length} of ${rows.length}` : rows.length} Total</Badge>
-                <Badge>{selected.size} selected</Badge>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={loading || saving || !unselectedVisible.length || !remainingSlots}
-                onClick={selectVisible}
-              >
-                Staff left {Math.min(unselectedVisible.length, remainingSlots)} 
-              </Button>
             </div>
 
             {!!selectedRows.length && (
@@ -222,8 +349,8 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
                     <X className="h-3 w-3 shrink-0" aria-hidden="true" />
                   </button>
                 ))}
-                <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setSelected(new Set())}>
-                  Clear all
+                <Button type="button" size="sm" variant="secondary" className={cn("h-7 px-2 text-xs", clearStyle)} disabled={saving} onClick={() => setSelected(new Set())}>
+                  Clear selections
                 </Button>
               </div>
             )}
@@ -246,7 +373,7 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
                 {rows.length ? "No staff match your search." : "No staff are assigned to this center."}
               </p>
             ) : (
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid max-h-[40dvh] gap-2 overflow-y-auto p-1 sm:grid-cols-2">
                 {visibleRows.map((person) => {
                   const id = String(person.id);
                   const checked = selected.has(id);
@@ -295,9 +422,8 @@ export function StaffTransferDialog({ centerId, centres, onClose, onTransferred 
             <p className="text-xs text-muted-foreground">Existing records stay at the current center.</p>
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" disabled={saving} onClick={onClose}>Cancel</Button>
-              <Button type="submit" disabled={saving || loading || !!loadError || !hasDestination || !selected.size}>
-                {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : <ArrowRight className="mr-2 h-4 w-4" aria-hidden="true" />}
-                {saving ? "Transferring…" : selected.size ? `Transfer ${selected.size} staff` : "Transfer staff"}
+              <Button type="submit" disabled={!canContinue}>
+                Continue <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </Button>
             </div>
           </div>
